@@ -12,14 +12,14 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*"]
 
-# D1 数据库：Deploy 向导里点“新建数据库”会自动创建并注入 database_id；
-# 也可先手动创建，再把真实 ID 填到下方（保持占位符会导致部署失败）：
-#   npx wrangler d1 create oci-helper-serverless
-# 表结构由 Worker 首次请求时自动 CREATE TABLE IF NOT EXISTS，无需手动跑 migration。
+# D1 数据库：仓库中保持占位符即可，真实 database_id 由 GitHub Actions
+# 在部署时自动检测/创建后注入（见 .github/workflows/deploy.yml）。
+# 本机手动部署时请先执行：npx wrangler d1 create oci-helper-serverless
+# 再把返回的 database_id 填到这里。表结构由 Worker 首次请求时自动创建。
 [[d1_databases]]
 binding = "DB"
 database_name = "oci-helper-serverless"
-database_id = "b7440ae6-5fdd-473e-bb92-fa69f2de1005"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"
 
 [[durable_objects.bindings]]
