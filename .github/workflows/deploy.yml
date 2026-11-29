@@ -1,0 +1,247 @@
+name: Deploy to Cloudflare Workers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cf
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-cloudflare:
+    name: "① 检测 Cloudflare API Secrets"
+    runs-on: ubuntu-latest
+    outputs:
+      cf_ready: ${{ steps.check.outputs.cf_ready }}
+      cf_missing: ${{ steps.check.outputs.cf_missing }}
+    steps:
+      - name: 检测 Cloudflare Secrets
+        id: check
+        shell: bash
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=()
+          [ -z "$CF_API_TOKEN" ] && missing+=("CLOUDFLARE_API_TOKEN")
+          [ -z "$CF_ACCOUNT_ID" ] && missing+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "cf_ready=false" >> "$GITHUB_OUTPUT"
+            echo "cf_missing=${missing[*]}" >> "$GITHUB_OUTPUT"
+            echo "⏭️ 缺少 Cloudflare API Secrets：${missing[*]}"
+          else
+            echo "cf_ready=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Cloudflare API Secrets 已配置"
+          fi
+
+      - name: 写入 Summary
+        if: always()
+        shell: bash
+        env:
+          CF_READY: ${{ steps.check.outputs.cf_ready }}
+          CF_MISSING: ${{ steps.check.outputs.cf_missing }}
+        run: |
+          if [ "$CF_READY" == "true" ]; then
+            echo "### ① 检测 Cloudflare API Secrets：✅ 通过" >> "$GITHUB_STEP_SUMMARY"
+            echo "- \`CLOUDFLARE_API_TOKEN\`、\`CLOUDFLARE_ACCOUNT_ID\` 已配置" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ① 检测 Cloudflare API Secrets：⏭️ 跳过" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 缺少 Secret：$CF_MISSING" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 部署步骤将自动跳过，补配后重新运行即可" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  check-project-secrets:
+    name: "② 检测项目必填 Secrets"
+    runs-on: ubuntu-latest
+    outputs:
+      project_ready: ${{ steps.check.outputs.project_ready }}
+      project_missing: ${{ steps.check.outputs.project_missing }}
+    steps:
+      - name: 检测项目 Secrets
+        id: check
+        shell: bash
+        env:
+          AUTH_PASSWORD: ${{ secrets.AUTH_PASSWORD }}
+          AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
+          KEY_SECRET: ${{ secrets.KEY_SECRET }}
+        run: |
+          missing=()
+          [ -z "$AUTH_PASSWORD" ] && missing+=("AUTH_PASSWORD")
+          [ -z "$AUTH_SECRET" ] && missing+=("AUTH_SECRET")
+          [ -z "$KEY_SECRET" ] && missing+=("KEY_SECRET")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "project_ready=false" >> "$GITHUB_OUTPUT"
+            echo "project_missing=${missing[*]}" >> "$GITHUB_OUTPUT"
+            echo "⏭️ 缺少项目必填 Secrets：${missing[*]}"
+          else
+            echo "project_ready=true" >> "$GITHUB_OUTPUT"
+            echo "✅ 项目必填 Secrets 已配置"
+          fi
+
+      - name: 写入 Summary
+        if: always()
+        shell: bash
+        env:
+          PROJECT_READY: ${{ steps.check.outputs.project_ready }}
+          PROJECT_MISSING: ${{ steps.check.outputs.project_missing }}
+        run: |
+          if [ "$PROJECT_READY" == "true" ]; then
+            echo "### ② 检测项目必填 Secrets：✅ 通过" >> "$GITHUB_STEP_SUMMARY"
+            echo "- \`AUTH_PASSWORD\`、\`AUTH_SECRET\`、\`KEY_SECRET\` 已配置" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ② 检测项目必填 Secrets：⏭️ 跳过" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 缺少 Secret：$PROJECT_MISSING" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 部署步骤将自动跳过，补配后重新运行即可" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  deploy:
+    name: "③ 自动检测/创建 D1 并部署"
+    runs-on: ubuntu-latest
+    needs: [check-cloudflare, check-project-secrets]
+    if: needs.check-cloudflare.outputs.cf_ready == 'true' && needs.check-project-secrets.outputs.project_ready == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: 检测或创建 D1 数据库
+        id: d1
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          DB_NAME="oci-helper-serverless"
+          EXISTING_ID=$(npx wrangler d1 list --json | jq -r ".[] | select(.name==\"$DB_NAME\") | .uuid" | head -n 1)
+          if [ -n "$EXISTING_ID" ]; then
+            DB_ID="$EXISTING_ID"
+            echo "result=exists" >> "$GITHUB_OUTPUT"
+            echo "✅ 检测到已存在的 D1 数据库 ${DB_NAME}（ID: ${DB_ID}），自动关联"
+          else
+            DB_ID=$(npx wrangler d1 create "$DB_NAME" | tee /tmp/d1-create.log | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)
+            if [ -z "$DB_ID" ]; then
+              echo "::error::D1 数据库创建失败"
+              cat /tmp/d1-create.log
+              echo "d1_error=$(tail -n 3 /tmp/d1-create.log | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "result=created" >> "$GITHUB_OUTPUT"
+            echo "✅ 未检测到 D1 数据库，已自动创建（ID: ${DB_ID}）"
+          fi
+          echo "database_id=$DB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: 生成 CI wrangler 配置
+        shell: bash
+        env:
+          D1_DATABASE_ID: ${{ steps.d1.outputs.database_id }}
+          AUTH_PASSWORD: ${{ secrets.AUTH_PASSWORD }}
+          AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
+          KEY_SECRET: ${{ secrets.KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          cat > wrangler.ci.toml <<EOF
+          name = "oci-helper-serverless"
+          main = "dist/index.js"
+          compatibility_date = "2026-09-01"
+          compatibility_flags = ["nodejs_compat"]
+
+          [observability]
+          enabled = true
+
+          [assets]
+          directory = "web-dist"
+          binding = "ASSETS"
+          not_found_handling = "single-page-application"
+          run_worker_first = ["/api/*"]
+
+          [[d1_databases]]
+          binding = "DB"
+          database_name = "oci-helper-serverless"
+          database_id = "${D1_DATABASE_ID}"
+          migrations_dir = "migrations"
+
+          [[durable_objects.bindings]]
+          name = "LOG_HUB"
+          class_name = "LogHub"
+
+          [[durable_objects.bindings]]
+          name = "VNC_TUNNEL"
+          class_name = "VncTunnel"
+
+          [exports.LogHub]
+          type = "durable-object"
+          storage = "sqlite"
+
+          [exports.VncTunnel]
+          type = "durable-object"
+          storage = "sqlite"
+
+          [triggers]
+          crons = ["* * * * *"]
+
+          [vars]
+          AUTH_PASSWORD = "${AUTH_PASSWORD}"
+          AUTH_SECRET = "${AUTH_SECRET}"
+          KEY_SECRET = "${KEY_SECRET}"
+          EOF
+          echo "✅ 已生成 wrangler.ci.toml"
+
+      - name: 部署到 Cloudflare Workers
+        id: deploy
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          OUTPUT=$(npx wrangler deploy --config wrangler.ci.toml 2>&1) || DEPLOY_FAILED=1
+          echo "$OUTPUT"
+          if [ "${DEPLOY_FAILED:-0}" == "1" ]; then
+            echo "deploy_error=$(echo "$OUTPUT" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          URL=$(echo "$OUTPUT" | grep -oE 'https://[a-z0-9-]+\.workers\.dev' | head -n 1)
+          echo "worker_url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: 写入部署 Summary
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          D1_RESULT: ${{ steps.d1.outputs.result }}
+          D1_ID: ${{ steps.d1.outputs.database_id }}
+          D1_ERROR: ${{ steps.d1.outputs.d1_error }}
+          WORKER_URL: ${{ steps.deploy.outputs.worker_url }}
+          DEPLOY_ERROR: ${{ steps.deploy.outputs.deploy_error }}
+        run: |
+          echo "### ③ 部署到 Cloudflare：$JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$JOB_STATUS" == "success" ]; then
+            echo "- ✅ 部署成功" >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$D1_RESULT" ]; then
+              echo "- D1 数据库：${D1_RESULT}（ID: ${D1_ID}）" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ -n "$WORKER_URL" ]; then
+              echo "- 访问地址：$WORKER_URL" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "- ❌ 部署失败" >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$D1_ERROR" ]; then
+              echo "- D1 步骤错误：$D1_ERROR" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ -n "$DEPLOY_ERROR" ]; then
+              echo "- 部署错误：$DEPLOY_ERROR" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "- 详细日志请查看上方步骤输出" >> "$GITHUB_STEP_SUMMARY"
+          fi
