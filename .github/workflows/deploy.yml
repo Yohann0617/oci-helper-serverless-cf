@@ -212,7 +212,7 @@ jobs:
             echo "deploy_error=$(echo "$OUTPUT" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          URL=$(echo "$OUTPUT" | grep -oE 'https://[a-z0-9-]+\.workers\.dev' | head -n 1)
+          URL=$(echo "$OUTPUT" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -n 1 || true)
           echo "worker_url=$URL" >> "$GITHUB_OUTPUT"
 
       - name: 写入部署 Summary
