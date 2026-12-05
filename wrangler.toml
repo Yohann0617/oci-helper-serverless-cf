@@ -18,8 +18,8 @@ run_worker_first = ["/api/*"]
 # 表结构由 Worker 首次请求时自动 CREATE TABLE IF NOT EXISTS，无需手动跑 migration。
 [[d1_databases]]
 binding = "DB"
-database_name = "oci-helper-serverless"
-database_id = "b7440ae6-5fdd-473e-bb92-fa69f2de1005"
+database_name = "cfoci_d1"
+database_id = "154d256e-58cf-444d-8eaf-3017423e9096"
 migrations_dir = "migrations"
 
 [[durable_objects.bindings]]
